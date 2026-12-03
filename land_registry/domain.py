@@ -1,4 +1,7 @@
 """Бізнес-логіка: категорії дат, підготовка даних, зведені таблиці."""
+from dataclasses import dataclass
+
+import numpy as np
 import pandas as pd
 
 from .config import (
@@ -12,6 +15,7 @@ from .config import (
     YEARS,
     today,
 )
+from .geo import massif_labels, wkt_to_shape
 
 
 def bucketize(d: pd.Series) -> pd.Series:
@@ -82,3 +86,82 @@ def build_pivot(summary_df: pd.DataFrame) -> pd.DataFrame:
     pivot = pivot.reindex(columns=SUMMARY_BUCKETS, fill_value=0)
     pivot["Разом"] = pivot[SUMMARY_BUCKETS].sum(axis=1)
     return pivot.reset_index()
+
+@dataclass(frozen=True)
+class ContractorGeo:
+    parcels: pd.DataFrame   # ділянки з геометрією: Кадастровий номер, Площа, Масив, Lat, Lon
+    massifs: pd.DataFrame   # Масив, Ділянок, Площа, га (за спаданням площі)
+    no_geom_count: int
+    no_geom_area: float
+
+
+def build_contractor_geo(parcels: pd.DataFrame, geoms: pd.DataFrame) -> ContractorGeo:
+    """Масиви та центроїди ділянок одного контрагента."""
+    df = parcels.copy()
+    df["Кадастровий номер"] = df["Cad_Num"].astype(str).str.strip()
+    df = df.drop_duplicates("Кадастровий номер")
+    df["Площа, га"] = pd.to_numeric(df["Area_DZK"], errors="coerce").fillna(0)
+
+    shapes = {}
+    for cad, w in zip(geoms["cadasrNumb"], geoms["WKT"], strict=True):
+        g = wkt_to_shape(w)
+        if g is not None:
+            shapes[str(cad).strip()] = g
+
+    has_geom = df["Кадастровий номер"].isin(shapes)
+    no_geom = df[~has_geom]
+    df = df[has_geom].copy()
+    empty_m = pd.DataFrame(columns=["Масив", "Ділянок", "Площа, га"])
+    if df.empty:
+        return ContractorGeo(df, empty_m, len(no_geom), float(no_geom["Площа, га"].sum()))
+
+    cads = df["Кадастровий номер"]
+    df["Масив"] = cads.map(massif_labels({c: shapes[c] for c in cads}))
+    df["Lon"] = cads.map(lambda c: shapes[c].centroid.x)
+    df["Lat"] = cads.map(lambda c: shapes[c].centroid.y)
+
+    massifs = (
+        df.groupby("Масив")
+        .agg(**{"Ділянок": ("Кадастровий номер", "nunique"), "Площа, га": ("Площа, га", "sum")})
+        .sort_values("Площа, га", ascending=False)
+        .reset_index()
+    )
+    renum = {old: i + 1 for i, old in enumerate(massifs["Масив"])}  # 1 = найбільший
+    massifs["Масив"] = massifs["Масив"].map(renum)
+    df["Масив"] = df["Масив"].map(renum)
+    return ContractorGeo(df, massifs, len(no_geom), float(no_geom["Площа, га"].sum()))
+
+def filter_by_period(parcels: pd.DataFrame, chosen: list[str]) -> pd.DataFrame:
+    """Додає «Дата завершення» / «Категорія» і лишає ділянки обраних періодів."""
+    df = parcels.copy()
+    df["Дата завершення"] = pd.to_datetime(df["Use_End_Calc"], errors="coerce")
+    df["Категорія"] = bucketize(df["Дата завершення"])
+    return df[df["Категорія"].isin(chosen)]
+
+
+def massif_stats(massifs: pd.DataFrame) -> dict[str, float]:
+    """Мін/макс/середня (проста) та середня зважена за площею (Σs² / Σs)."""
+    m = massifs["Площа, га"]
+    total = float(m.sum())
+    return {
+        "count": len(m),
+        "min": float(m.min()),
+        "max": float(m.max()),
+        "mean": float(m.mean()),
+        "weighted": float((m**2).sum() / total) if total > 0 else 0.0,
+    }
+
+def distance_stats(areas, dist) -> dict[str, float] | None:
+    """Статистика відстаней; NaN (немає маршруту) відкидаються та рахуються окремо."""
+    d = np.asarray(dist, dtype=float)
+    w = np.asarray(areas, dtype=float)
+    ok = np.isfinite(d)
+    if not ok.any():
+        return None
+    d, w = d[ok], w[ok]
+    weighted = float(np.average(d, weights=w)) if w.sum() > 0 else float(d.mean())
+    return {
+        "mean": float(d.mean()), "weighted": weighted,
+        "min": float(d.min()), "max": float(d.max()),
+        "unreachable": int((~ok).sum()),
+    }

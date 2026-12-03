@@ -70,3 +70,50 @@ def load_field_geoms(table: str, name_col: str) -> pd.DataFrame:
         df = pd.read_sql(text(q), c)
     df["GeomJson"] = df["WKT"].apply(wkt_to_geojson)
     return df
+
+_CONTRACTOR_EXPR = (
+    "COALESCE(NULLIF(LTRIM(RTRIM(User_DRRP)), ''), NULLIF(LTRIM(RTRIM(User_DZK)), ''))"
+)
+
+
+@st.cache_data(ttl=900)
+def load_contractor_names() -> tuple[str, ...]:
+    """Унікальні контрагенти (та сама логіка, що в domain._with_common_columns)."""
+    q = f"""
+        SELECT DISTINCT {_CONTRACTOR_EXPR} AS Name
+        FROM {TABLE}
+        WHERE {_CONTRACTOR_EXPR} IS NOT NULL
+        ORDER BY Name
+    """
+    with get_engine().connect() as c:
+        return tuple(pd.read_sql(text(q), c)["Name"])
+
+
+@st.cache_data(ttl=600)
+def load_contractor_parcels(name: str) -> pd.DataFrame:
+    q = text(
+        f"""
+        SELECT KOATUU, Cad_Num, Area_DZK, Use_End_Calc
+        FROM {TABLE}
+        WHERE {_CONTRACTOR_EXPR} = :name
+        """
+    )
+    with get_engine().connect() as c:
+        return pd.read_sql(q, c, params={"name": name})
+
+
+@st.cache_data(ttl=600)
+def load_contractor_geoms(name: str) -> pd.DataFrame:
+    """WKT усіх ділянок контрагента. Підзапит замість IN-списку (ліміт 2100 параметрів)."""
+    q = text(
+        f"""
+        SELECT LTRIM(RTRIM(p.cadasrNumb)) AS cadasrNumb, p.Shape.STAsText() AS WKT
+        FROM [dbo].[PARCEL_] p
+        WHERE LTRIM(RTRIM(p.cadasrNumb)) IN (
+            SELECT LTRIM(RTRIM(Cad_Num)) FROM {TABLE} WHERE {_CONTRACTOR_EXPR} = :name
+        )
+        """
+    )
+    with get_engine().connect() as c:
+        df = pd.read_sql(q, c, params={"name": name})
+    return df.drop_duplicates("cadasrNumb", keep="first")
