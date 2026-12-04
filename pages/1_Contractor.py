@@ -1,13 +1,11 @@
 """Сторінка: показники по контрагенту (масивність, відстані дорогами до Бази та Цукрового заводу)."""
 import re
 
-import folium
 import numpy as np
 import pandas as pd
 import streamlit as st
-from streamlit_folium import st_folium
 
-from land_registry.config import B_NONE, BUCKETS, GOOGLE_SAT_URL, PAGE_ICON
+from land_registry.config import B_NONE, BASE_PRESETS, BUCKETS, PAGE_ICON, SUGAR_PRESETS
 from land_registry.domain import (
     build_contractor_geo,
     distance_stats,
@@ -25,17 +23,13 @@ from land_registry.routing import RoutingError, road_distances_km
 
 PERIODS = [b for b in BUCKETS if b != B_NONE]  # впорядковані періоди для слайдера
 POINTS = {"base": "База", "sugar": "Цукровий завод"}
-DEFAULT_CENTER = [49.0, 28.5]  # Вінниччина
+PRESETS = {"base": BASE_PRESETS, "sugar": SUGAR_PRESETS}
 
 st.set_page_config(page_title="Показники контрагента", layout="wide", page_icon=PAGE_ICON)
 st.title("Показники по контрагенту")
 
 # Клік по карті → поля координат. Робимо ДО створення віджетів (інакше Streamlit не дозволить).
-_pending = st.session_state.pop("_pending_point", None)
-if _pending:
-    _key, _lat, _lon = _pending
-    st.session_state[f"{_key}_lat"] = round(_lat, 6)
-    st.session_state[f"{_key}_lon"] = round(_lon, 6)
+
 
 try:
     names = load_contractor_names()
@@ -49,40 +43,20 @@ def _get_point(key: str) -> tuple[float, float] | None:
     return (float(lat), float(lon)) if lat is not None and lon is not None else None
 
 
-def _pick_map() -> None:
-    """Карта для вибору точок кліком."""
-    target = st.radio("Що встановлюємо кліком на карті", list(POINTS),
-                      format_func=POINTS.get, horizontal=True)
-    fmap = folium.Map(
-        location=st.session_state.get("_map_center", DEFAULT_CENTER),
-        zoom_start=st.session_state.get("_map_zoom", 8), tiles=None,
-    )
-    folium.TileLayer("OpenStreetMap", name="OSM").add_to(fmap)
-    folium.TileLayer(tiles=GOOGLE_SAT_URL, attr="Google", name="Google Гібрид").add_to(fmap)
-    for key, color in (("base", "blue"), ("sugar", "red")):
-        pt = _get_point(key)
-        if pt:
-            folium.Marker(pt, tooltip=POINTS[key], icon=folium.Icon(color=color)).add_to(fmap)
-    folium.LayerControl().add_to(fmap)
-
-    out = st_folium(fmap, height=450, width=None, key="pick_map",
-                    returned_objects=["last_clicked", "zoom"])
-    if not out:
-        return
-    if out.get("zoom"):
-        st.session_state["_map_zoom"] = out["zoom"]
-    click = out.get("last_clicked")
-    if click:
-        stamp = (click["lat"], click["lng"])
-        if stamp != st.session_state.get("_last_click"):
-            st.session_state["_last_click"] = stamp
-            st.session_state["_pending_point"] = (target, click["lat"], click["lng"])
-            st.session_state["_map_center"] = [click["lat"], click["lng"]]
-            st.rerun()
+def _apply_preset(key: str) -> None:
+    """Callback списку: підставляє координати у поля вводу."""
+    choice = st.session_state.get(f"{key}_preset")
+    if choice is not None:
+        lat, lon = PRESETS[key][choice]
+        st.session_state[f"{key}_lat"] = lat
+        st.session_state[f"{key}_lon"] = lon
 
 
 def _point_inputs(key: str) -> None:
     st.subheader(POINTS[key])
+    st.selectbox("Готові варіанти", list(PRESETS[key]), index=None,
+                 placeholder="Оберіть зі списку або введіть координати нижче",
+                 key=f"{key}_preset", on_change=_apply_preset, args=(key,))
     st.number_input("Широта (lat)", value=None, min_value=-90.0, max_value=90.0,
                     step=0.0001, format="%.6f", key=f"{key}_lat")
     st.number_input("Довгота (lon)", value=None, min_value=-180.0, max_value=180.0,
@@ -144,8 +118,9 @@ def _render(res: dict) -> None:
     if res["no_geom_count"]:
         st.caption(f"Без геометрії в PARCEL_ (не враховано): {res['no_geom_count']} діл., "
                    f"{res['no_geom_area']:,.2f} га.")
-    st.dataframe(res["massifs"].style.format({"Площа, га": "{:,.2f}"}),
-                 width="stretch", hide_index=True)
+    with st.expander(f"Таблиця масивів ({ms['count']})", expanded=False):
+        st.dataframe(res["massifs"].style.format({"Площа, га": "{:,.2f}"}),
+                     width="stretch", hide_index=True)
 
     st.subheader("Відстані")
     if not res["dist"]:
@@ -177,9 +152,7 @@ lo, hi = st.select_slider("Період завершення оренди (ді�
                           value=(PERIODS[0], PERIODS[-1]))
 with_none = st.checkbox("Включати ділянки без дати завершення", value=True)
 
-st.markdown("**Точки на карті** — оберіть, що ставите, і клікніть по карті. "
-            "Координати також можна ввести вручну.")
-_pick_map()
+st.markdown("**Точки** — оберіть зі списку або введіть координати вручну.")
 col_base, col_sugar = st.columns(2)
 with col_base:
     _point_inputs("base")
